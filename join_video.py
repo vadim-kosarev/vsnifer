@@ -1222,16 +1222,21 @@ def run_ffmpeg(
 
 
 class Bookends(BaseModel):
-    """Intro (first) and outro (last) clips picked from the bookend directory."""
+    """Intro (second in the video) and outro (last) clips of one orientation."""
 
     intro: Path
-    outro: Path
+    outro: Optional[Path] = None
+
+    @property
+    def names(self) -> list[str]:
+        return [clip.name for clip in (self.intro, self.outro) if clip]
 
 
 class BookendsState(BaseModel):
-    """Persisted state: bookend clip file names used in the last successful run."""
+    """Persisted state: bookend clip names of the last successful run per orientation."""
 
-    files: list[str] = []
+    files: list[str] = []  # legacy format, shared by both orientations
+    by_orientation: dict[str, list[str]] = {}
     saved_at: Optional[str] = None
 
 
@@ -1239,74 +1244,136 @@ def _bookends_state_path(state_dir: Path) -> Path:
     return state_dir / "join_video.json"
 
 
-def load_previous_bookends(state_dir: Path) -> set[str]:
-    """Return file names of bookend clips used in the previous successful run."""
+def _read_bookends_state(state_dir: Path) -> BookendsState:
+    """Read the state file; a missing or broken file gives an empty state."""
     state_path: Path = _bookends_state_path(state_dir)
     if not state_path.exists():
-        return set()
+        return BookendsState()
     try:
-        state = BookendsState.model_validate_json(state_path.read_text(encoding="utf-8"))
+        return BookendsState.model_validate_json(state_path.read_text(encoding="utf-8"))
     except Exception as exc:
         logger.warning(f"Failed to read bookends state ({state_path}): {exc} — ignoring")
-        return set()
-    return set(state.files)
+        return BookendsState()
 
 
-def save_bookends(state_dir: Path, bookends: Bookends) -> None:
-    """Persist bookend file names so the next run does not reuse them."""
+def load_previous_bookends(state_dir: Path, orientation: str) -> set[str]:
+    """Return clip names used in the previous successful run of this orientation."""
+    state: BookendsState = _read_bookends_state(state_dir)
+    return set(state.by_orientation.get(orientation, state.files))
+
+
+def save_bookends(state_dir: Path, orientation: str, bookends: Bookends) -> None:
+    """Persist clip names so the next run of this orientation does not reuse them."""
     state_dir.mkdir(parents=True, exist_ok=True)
-    state = BookendsState(
-        files=[bookends.intro.name, bookends.outro.name],
-        saved_at=datetime.now().isoformat(timespec="seconds"),
-    )
+    state: BookendsState = _read_bookends_state(state_dir)
+    state.by_orientation[orientation] = bookends.names
+    state.saved_at = datetime.now().isoformat(timespec="seconds")
     state_path: Path = _bookends_state_path(state_dir)
     state_path.write_text(
         json.dumps(state.model_dump(), ensure_ascii=False, indent=2), encoding="utf-8"
     )
-    logger.info(f"Bookends saved to {state_path}: {bookends.intro.name}, {bookends.outro.name}")
+    logger.info(f"Bookends saved to {state_path} ({orientation}): {', '.join(bookends.names)}")
 
 
-def pick_bookends(bookend_dir: Path, previous: set[str]) -> Optional[Bookends]:
+def detect_clip_orientation(ffprobe: Path, clip: Path) -> Optional[str]:
     """
-    Pick two distinct random clips from bookend_dir: one intro, one outro.
+    Return 'vertical' or 'horizontal' for a clip, None if it cannot be determined.
 
-    Clips used in the previous run (by file name) are excluded. If fewer than
-    two fresh clips remain, previously used clips are allowed as a fallback
-    so the run is not blocked. Returns None if the directory has < 2 clips.
+    The file name prefix (vertical_ / horizontal_) wins; clips without a prefix
+    are probed for frame size, taking the rotation flag into account.
+    """
+    for orientation in ("vertical", "horizontal"):
+        if clip.name.lower().startswith(f"{orientation}_"):
+            return orientation
+
+    cmd: list[str] = [
+        str(ffprobe), "-v", "quiet", "-print_format", "json",
+        "-select_streams", "v:0", "-show_streams", str(clip),
+    ]
+    result = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8")
+    try:
+        stream: dict = json.loads(result.stdout)["streams"][0]
+        width, height = int(stream["width"]), int(stream["height"])
+        rotation: int = next(
+            (int(d["rotation"]) for d in stream.get("side_data_list", []) if "rotation" in d), 0
+        )
+    except (ValueError, KeyError, IndexError, TypeError) as exc:
+        logger.warning(f"Skipping bookend {clip} — cannot detect orientation: {exc!r}")
+        return None
+    if rotation % 180 != 0:
+        width, height = height, width
+    return "vertical" if height > width else "horizontal"
+
+
+def pick_bookends(
+    bookend_dir: Path, previous: set[str], orientation: str, ffprobe: Path
+) -> Optional[Bookends]:
+    """
+    Pick random clips of the given orientation: an intro and a different outro.
+
+    Clips from the previous run are used only when there are not enough fresh
+    ones. With a single matching clip only the intro is set; with none the
+    result is None.
     """
     if not bookend_dir.is_dir():
         logger.warning(f"Bookend directory not found, skipping bookends: {bookend_dir}")
         return None
 
-    all_clips: list[Path] = sorted(
+    clips: list[Path] = sorted(
         f for f in bookend_dir.iterdir()
-        if f.is_file() and f.suffix.lower() in VIDEO_EXTENSIONS
+        if f.is_file()
+        and f.suffix.lower() in VIDEO_EXTENSIONS
+        and detect_clip_orientation(ffprobe, f) == orientation
     )
-    if len(all_clips) < 2:
-        logger.warning(
-            f"Bookend directory has {len(all_clips)} clip(s), need at least 2 — skipping bookends"
-        )
+    if not clips:
+        logger.warning(f"No {orientation} clips in {bookend_dir} — skipping bookends")
         return None
+    if len(clips) == 1:
+        logger.warning(f"Only one {orientation} clip in {bookend_dir} — intro only, no outro")
 
-    fresh: list[Path] = [f for f in all_clips if f.name not in previous]
-    if len(fresh) >= 2:
-        intro, outro = random.sample(fresh, 2)
-    else:
+    fresh: list[Path] = [f for f in clips if f.name not in previous]
+    reused: list[Path] = [f for f in clips if f.name in previous]
+    if len(fresh) < min(2, len(clips)):
         logger.warning(
-            f"Only {len(fresh)} bookend clip(s) not used in the previous run "
-            f"(of {len(all_clips)} total) — reusing previous clips to fill the gap"
+            f"Only {len(fresh)} {orientation} bookend clip(s) not used in the previous run "
+            f"(of {len(clips)} total) — reusing previous clips to fill the gap"
         )
-        reused: list[Path] = [f for f in all_clips if f.name in previous]
-        intro, outro = (fresh + random.sample(reused, 2 - len(fresh)))[:2]
-        if random.random() < 0.5:
-            intro, outro = outro, intro
+    random.shuffle(fresh)
+    random.shuffle(reused)
+    picked: list[Path] = (fresh + reused)[:2]
+    bookends = Bookends(intro=picked[0], outro=picked[1] if len(picked) > 1 else None)
 
     logger.info(
-        f"Bookends picked from {bookend_dir} "
+        f"Bookends picked from {bookend_dir} for {orientation} "
         f"(excluded from previous run: {sorted(previous) or '-'}): "
-        f"intro={intro.name}, outro={outro.name}"
+        f"intro={bookends.intro.name}, outro={bookends.outro.name if bookends.outro else '-'}"
     )
-    return Bookends(intro=intro, outro=outro)
+    return bookends
+
+
+def arrange_videos(
+    videos: list[Path],
+    scores: dict[Path, float],
+    sort: str,
+    bookends: Optional[Bookends],
+) -> list[Path]:
+    """
+    Build the final order: best clip, intro, remaining clips, outro.
+
+    The best clip has the highest interest score and is moved, not duplicated.
+    On a tie it is the one interest-asc would put last (interest-desc: first).
+    """
+    candidates: list[Path] = videos if sort == "interest-desc" else list(reversed(videos))
+    best: Path = max(candidates, key=lambda v: scores[v])
+    logger.info(f"Best clip moved to the start: {best}  interest={scores[best]:.4f}")
+
+    ordered: list[Path] = [best]
+    if bookends:
+        ordered.append(bookends.intro)
+    ordered.extend(v for v in videos if v != best)
+    if bookends and bookends.outro:
+        ordered.append(bookends.outro)
+    return ordered
 
 
 def _parse_last_days(value: str) -> int:
@@ -1526,9 +1593,10 @@ Examples:
         default=_default_bookend_dir,
         metavar="DIR",
         help=(
-            "Directory with intro/outro clips. Two distinct random clips are taken: "
-            "the first opens the video, the second closes it. Clips used in the "
-            "previous run are excluded (state kept in STATE_DIR/join_video.json). "
+            "Directory with intro/outro clips. Two distinct random clips matching "
+            "--orientation are taken: one goes second (after the best clip), the other "
+            "closes the video. Clips used in the previous run of the same orientation "
+            "are excluded (state kept in STATE_DIR/join_video.json). "
             f"Default from .env BOOKEND_DIR: {_default_bookend_dir or '(not set — disabled)'}"
         ),
     )
@@ -1704,15 +1772,15 @@ Examples:
             logger.debug("Ad filter: no rules configured, skipping")
 
     # Interest-based sort
-    interest_scores: dict[Path, float] = {}
+    # Scores are needed for any sort mode: the best clip always opens the video
+    weights = load_interest_weights()
+    logger.info(
+        f"Computing interest scores "
+        f"(weights: reactions={weights.reactions}, "
+        f"forwards={weights.forwards}, replies={weights.replies})"
+    )
+    interest_scores: dict[Path, float] = compute_interest_scores(videos, weights)
     if args.sort in ("interest-asc", "interest-desc"):
-        weights = load_interest_weights()
-        logger.info(
-            f"Computing interest scores "
-            f"(weights: reactions={weights.reactions}, "
-            f"forwards={weights.forwards}, replies={weights.replies})"
-        )
-        interest_scores = compute_interest_scores(videos, weights)
         reverse_order = args.sort == "interest-desc"
         videos = sorted(videos, key=lambda v: interest_scores[v], reverse=reverse_order)
         logger.info(
@@ -1734,9 +1802,13 @@ Examples:
 
     bookends: Optional[Bookends] = None
     if _bookends_enabled:
-        bookends = pick_bookends(Path(args.bookend_dir), load_previous_bookends(_state_dir))
-        if bookends:
-            videos = [bookends.intro, *videos, bookends.outro]
+        bookends = pick_bookends(
+            Path(args.bookend_dir),
+            load_previous_bookends(_state_dir, args.orientation),
+            args.orientation,
+            ffprobe,
+        )
+    videos = arrange_videos(videos, interest_scores, args.sort, bookends)
 
     for v in videos:
         meta_file = v.parent / "meta.json"
@@ -1769,7 +1841,7 @@ Examples:
 
     # Persist only after a successful encode, so a failed run does not burn the picks
     if bookends:
-        save_bookends(_state_dir, bookends)
+        save_bookends(_state_dir, args.orientation, bookends)
 
 
 if __name__ == "__main__":
