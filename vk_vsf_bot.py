@@ -736,7 +736,7 @@ async def _download_with_watchdog(
 async def cmd_download(args: argparse.Namespace) -> None:
     """
     Handle 'download' command with retry logic.
-    If not all channels download successfully, retries for up to 20 hours (40 × 30min).
+    If not all channels download successfully, retries up to DOWNLOAD_MAX_RETRIES times, DOWNLOAD_RETRY_DELAY_MIN apart.
     """
     # Determine channel list
     if args.all_channels:
@@ -784,9 +784,9 @@ async def cmd_download(args: argparse.Namespace) -> None:
         logger.error(f"Credential error: {e}")
         raise
 
-    # Retry loop: keep trying for up to 20 hours if not all channels complete
-    max_retries = 40  # ~20 hours (40 retries × 30 min)
-    retry_delay_sec = 1800  # 30 minutes
+    # Retry loop: keep trying if not all channels complete
+    max_retries: int = int(os.getenv("DOWNLOAD_MAX_RETRIES", "10"))
+    retry_delay_min: float = float(os.getenv("DOWNLOAD_RETRY_DELAY_MIN", "10"))
     retry_count = 0
 
     while True:
@@ -876,12 +876,12 @@ async def cmd_download(args: argparse.Namespace) -> None:
             retry_count += 1
             logger.warning(
                 f"Only {len(completed_channels)}/{len(channels)} channels completed. "
-                f"Retry {retry_count}/{max_retries} after 30 minutes..."
+                f"Retry {retry_count}/{max_retries} after {retry_delay_min:g} minutes..."
             )
-            await asyncio.sleep(retry_delay_sec)
+            await asyncio.sleep(retry_delay_min * 60)
         else:
             logger.error(
-                f"FATAL: Failed to download all channels after 20 hours. "
+                f"FATAL: Failed to download all channels after {max_retries} retries. "
                 f"Only {len(completed_channels)}/{len(channels)} channels completed. Aborting."
             )
             exit(1)
