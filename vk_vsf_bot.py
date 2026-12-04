@@ -15,9 +15,20 @@ from pathlib import Path
 from typing import Optional
 
 import argparse
+import shutil
+from collections import Counter
+
 from dotenv import load_dotenv
 from pydantic import BaseModel
 from telethon import TelegramClient
+from telethon.errors import (
+    ChannelInvalidError,
+    ChannelPrivateError,
+    InviteHashExpiredError,
+    InviteHashInvalidError,
+    UsernameInvalidError,
+    UsernameNotOccupiedError,
+)
 from telethon.tl.types import Message
 
 from config import (
@@ -413,6 +424,83 @@ async def resolve_channel(client: TelegramClient, channel_id: str, channel_dir: 
     return entity
 
 
+# Files in a post folder that are not media
+POST_SERVICE_FILES: set[str] = {"meta.json", "text.txt"}
+PARTIAL_DIR_NAME: str = ".partial"
+
+# Failed media downloads per post folder in this process
+_media_failures: Counter[Path] = Counter()
+
+
+class IncompleteDownloadError(Exception):
+    """Some posts of a channel failed to download and should be retried."""
+
+
+def _post_media_files(post_dir: Path) -> list[Path]:
+    return [f for f in post_dir.iterdir() if f.is_file() and f.name not in POST_SERVICE_FILES]
+
+
+def _has_downloadable_media(message: Message) -> bool:
+    return bool(message.photo or message.document) and message.file is not None
+
+
+def _is_media_file_valid(message: Message, path: Path) -> bool:
+    """Check that a file is not empty and, for documents, has the size Telegram reports."""
+    size: int = path.stat().st_size
+    if size == 0:
+        return False
+    if message.document and message.file.size:
+        return size == message.file.size
+    return True
+
+
+def is_post_complete(message: Message, post_dir: Path) -> bool:
+    """A post is complete when meta.json exists and its media file is fully downloaded."""
+    if not (post_dir / "meta.json").exists():
+        return False
+    if not _has_downloadable_media(message):
+        return True
+    return any(_is_media_file_valid(message, f) for f in _post_media_files(post_dir))
+
+
+async def download_post_media(
+    client: TelegramClient, message: Message, post_dir: Path
+) -> Optional[Path]:
+    """
+    Download media to a temporary subfolder and move it to post_dir when it is complete.
+
+    Replaces broken media files left in post_dir by earlier interrupted runs.
+    Returns None when the post has nothing to download.
+
+    Raises:
+        IncompleteDownloadError: the file is missing, empty or truncated.
+    """
+    partial_dir: Path = post_dir / PARTIAL_DIR_NAME
+    if partial_dir.exists():
+        shutil.rmtree(partial_dir)
+    partial_dir.mkdir()
+
+    downloaded: Optional[str] = await client.download_media(message, file=f"{partial_dir}/")
+    if not downloaded:
+        partial_dir.rmdir()
+        if _has_downloadable_media(message):
+            raise IncompleteDownloadError("media download returned nothing")
+        return None
+
+    source = Path(downloaded)
+    if _has_downloadable_media(message) and not _is_media_file_valid(message, source):
+        raise IncompleteDownloadError(
+            f"got {source.stat().st_size} bytes, expected {message.file.size}"
+        )
+
+    for old_file in _post_media_files(post_dir):
+        logger.info(f"Post {message.id}: removing old media file {old_file.name}")
+        old_file.unlink()
+    target: Path = source.replace(post_dir / source.name)
+    partial_dir.rmdir()
+    return target
+
+
 async def download_channel_posts(
     client: TelegramClient,
     channel_id: str,
@@ -436,7 +524,15 @@ async def download_channel_posts(
       text.txt        — post text (if any)
       channel_id.txt  — cached numeric channel ID (channel root folder)
       <media>         — photo/video/document files (if any)
+
+    meta.json is written last, so a post with failed media is not marked as downloaded.
+
+    Raises:
+        IncompleteDownloadError: some posts failed and have attempts left
+            (MEDIA_MAX_ATTEMPTS per post in one run).
     """
+    max_attempts: int = int(os.getenv("MEDIA_MAX_ATTEMPTS", "5"))
+    failed_posts: list[int] = []
     channel_dir: Path = work_dir / channel_to_folder_name(channel_id)
     channel_dir.mkdir(parents=True, exist_ok=True)
 
@@ -472,19 +568,21 @@ async def download_channel_posts(
             continue
 
         # In normal mode skip already downloaded posts
-        if meta_exists and not refresh_meta:
+        if not refresh_meta and is_post_complete(message, post_dir):
             logger.info(f"[{ch}][{total}/{count}] Post {message.id}: already downloaded, skipping")
             skipped += 1
             continue
 
         if refresh_meta and meta_exists:
             logger.info(f"[{ch}][{total}/{count}] Post {message.id} ({message.date}): refreshing meta")
+        elif meta_exists:
+            logger.warning(f"[{ch}][{total}/{count}] Post {message.id}: media is incomplete, downloading again")
         else:
             logger.info(f"[{ch}][{total}/{count}] Post {message.id} ({message.date})")
 
         post_dir.mkdir(exist_ok=True)
 
-        # Save / overwrite metadata
+        # Build metadata (saved after media)
         reactions_total, reactions = parse_reactions(message)
         meta: dict = {
             "post_id": message.id,
@@ -497,9 +595,6 @@ async def download_channel_posts(
             "reactions_total": reactions_total,
             "reactions": reactions,
         }
-        (post_dir / "meta.json").write_text(
-            json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8"
-        )
 
         # Save / overwrite text
         if message.text:
@@ -510,33 +605,68 @@ async def download_channel_posts(
 
         if refresh_meta and meta_exists:
             # Meta-only refresh — do not download media
+            (post_dir / "meta.json").write_text(
+                json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
             refreshed += 1
             await _human_delay(short=True)
             continue
 
+        # Keep the ad check of a post downloaded again; nude_check belongs to the old file
+        if meta_exists:
+            try:
+                old_meta: dict = json.loads((post_dir / "meta.json").read_text(encoding="utf-8"))
+                if "ad_check" in old_meta:
+                    meta["ad_check"] = old_meta["ad_check"]
+            except (OSError, ValueError, TypeError) as e:
+                logger.warning(f"[{ch}] Post {message.id}: cannot read old meta.json: {e}")
+
         # Download media
         if message.media:
             try:
-                media_path: Optional[Path] = await client.download_media(
-                    message, file=str(post_dir) + "/"
-                )
-                if media_path:
-                    logger.info(f"[{ch}][{total}/{count}] Post {message.id}: saved media → {Path(media_path).name}")
-                else:
-                    logger.warning(f"[{ch}][{total}/{count}] Post {message.id}: media download returned None")
+                media_path: Optional[Path] = await download_post_media(client, message, post_dir)
             except Exception as e:
-                logger.error(f"[{ch}][{total}/{count}] Post {message.id}: media download failed: {e}")
-            await _human_delay(short=False)
-        else:
-            logger.info(f"[{ch}][{total}/{count}] Post {message.id}: text only")
-            await _human_delay(short=True)
+                _media_failures[post_dir] += 1
+                attempts: int = _media_failures[post_dir]
+                logger.error(
+                    f"[{ch}][{total}/{count}] Post {message.id}: media download failed "
+                    f"(attempt {attempts}/{max_attempts}): {e!r}"
+                )
+                if attempts < max_attempts:
+                    failed_posts.append(message.id)
+                await _human_delay(short=False)
+                continue
+            if media_path:
+                logger.info(f"[{ch}][{total}/{count}] Post {message.id}: saved media → {media_path.name}")
+            else:
+                logger.info(f"[{ch}][{total}/{count}] Post {message.id}: no downloadable media")
 
+        (post_dir / "meta.json").write_text(
+            json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        await _human_delay(short=not message.media)
         downloaded += 1
 
     if refresh_meta:
         logger.info(f"Done: {refreshed} meta refreshed, {downloaded} new, {skipped} skipped (total seen: {total})")
     else:
         logger.info(f"Done: {downloaded} downloaded, {skipped} already existed (total seen: {total})")
+
+    if failed_posts:
+        raise IncompleteDownloadError(f"{len(failed_posts)} post(s) failed: {failed_posts}")
+
+
+# Errors that no retry or proxy switch can fix: the channel itself is unavailable.
+# ValueError is what Telethon get_entity() raises for an unknown or not joined channel.
+PERMANENT_CHANNEL_ERRORS: tuple[type[Exception], ...] = (
+    ChannelInvalidError,
+    ChannelPrivateError,
+    InviteHashExpiredError,
+    InviteHashInvalidError,
+    UsernameInvalidError,
+    UsernameNotOccupiedError,
+    ValueError,
+)
 
 
 async def _proxy_watchdog(monitor: ConnectionDropMonitor, check_interval: float = 15.0) -> None:
@@ -669,10 +799,13 @@ async def cmd_download(args: argparse.Namespace) -> None:
         monitor.attach()
 
         completed_channels: set[str] = set()
+        unavailable_channels: set[str] = set()
         max_attempts: int = max(proxy_manager.count, 1)
 
         for attempt in range(max_attempts):
-            remaining: list[str] = [ch for ch in channels if ch not in completed_channels]
+            remaining: list[str] = [
+                ch for ch in channels if ch not in completed_channels | unavailable_channels
+            ]
             if not remaining:
                 break
 
@@ -705,9 +838,14 @@ async def cmd_download(args: argparse.Namespace) -> None:
                         switch_triggered = await _download_with_watchdog(
                             client, channel_id, count, work_dir, since, monitor, refresh_meta
                         )
+                    except PERMANENT_CHANNEL_ERRORS as e:
+                        logger.error(f"Channel {channel_id} is unavailable, skipping: {e!r}")
+                        unavailable_channels.add(channel_id)
+                        continue
                     except Exception as e:
-                        logger.error(f"Failed to download from {channel_id}: {e}")
-                        switch_triggered = False
+                        # Not completed: stays in the list for the next proxy or retry
+                        logger.error(f"Failed to download from {channel_id}, will retry: {e!r}")
+                        continue
 
                     if switch_triggered:
                         logger.warning(
@@ -726,9 +864,11 @@ async def cmd_download(args: argparse.Namespace) -> None:
 
         monitor.detach()
 
-        # Check if all channels completed
-        if len(completed_channels) == len(channels):
+        # Done when nothing is left to retry (unavailable channels are not retried)
+        if set(channels) <= completed_channels | unavailable_channels:
             logger.info(f"Download finished. Completed {len(completed_channels)}/{len(channels)} channel(s).")
+            if unavailable_channels:
+                logger.warning(f"Unavailable channels: {', '.join(sorted(unavailable_channels))}")
             return
 
         # Not all channels completed — check if we should retry
