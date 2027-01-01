@@ -319,6 +319,7 @@ class ConnectionDropMonitor(logging.Handler):
         self._max_drops: int = max_drops
         self._window_secs: float = window_secs
         self._timestamps: deque[float] = deque()
+        self.total_drops: int = 0  # not affected by reset()
 
     # -- logging.Handler interface ------------------------------------------
 
@@ -326,6 +327,7 @@ class ConnectionDropMonitor(logging.Handler):
         if self._DROP_PATTERN in record.getMessage():
             now: float = time.monotonic()
             self._timestamps.append(now)
+            self.total_drops += 1
             self._evict_old(now)
             _logger.debug(
                 f"Connection drop #{len(self._timestamps)} recorded "

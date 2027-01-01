@@ -9,3 +9,4 @@ langsmith>=0.2
 nudenet>=3.4
 opencv-python>=4.0
 langgraph-cli[inmem]
+numpy>=2.0

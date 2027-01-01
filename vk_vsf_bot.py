@@ -10,6 +10,7 @@ import json
 import logging
 import os
 import random
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
@@ -37,26 +38,13 @@ from config import (
     ProxySwitchNeeded,
     load_app_config,
 )
+from log_setup import log_event, logged_run, setup_logging
 
 # Load environment variables
 load_dotenv()
 
-# Configure logging — log file named after the script: logs/<script_name>.log
-_log_level: int = getattr(logging, os.getenv("LOG_LEVEL", "INFO").upper(), logging.INFO)
-_logs_dir: Path = Path("logs")
-_logs_dir.mkdir(exist_ok=True)
-_log_file: Path = _logs_dir / f"{Path(__file__).stem}.log"
-
-logging.basicConfig(
-    level=_log_level,
-    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
-    handlers=[
-        logging.FileHandler(_log_file),
-        logging.StreamHandler(),
-    ],
-)
+setup_logging(Path(__file__).stem)
 logger: logging.Logger = logging.getLogger(__name__)
-logger.debug(f"Logging level: {logging.getLevelName(_log_level)}, log file: {_log_file}")
 
 
 class TelegramCredentials(BaseModel):
@@ -427,6 +415,8 @@ async def resolve_channel(client: TelegramClient, channel_id: str, channel_dir: 
 # Files in a post folder that are not media
 POST_SERVICE_FILES: set[str] = {"meta.json", "text.txt"}
 PARTIAL_DIR_NAME: str = ".partial"
+# Results of later steps that stay valid when only the post metadata is refreshed
+REFRESH_KEPT_META_KEYS: tuple[str, ...] = ("ad_check", "nude_check", "video_hash")
 
 # Failed media downloads per post folder in this process
 _media_failures: Counter[Path] = Counter()
@@ -434,6 +424,74 @@ _media_failures: Counter[Path] = Counter()
 
 class IncompleteDownloadError(Exception):
     """Some posts of a channel failed to download and should be retried."""
+
+
+# Average of _human_delay(short=False)
+AVG_POST_PAUSE_SEC: float = 3.0
+
+
+class ChannelPlan(BaseModel):
+    """What is to be downloaded from one channel, known before the download starts."""
+
+    total_posts: int = 0
+    total_bytes: int = 0
+    pending: dict[int, int] = {}  # post id -> media size reported by Telegram
+
+
+class ChannelStats(BaseModel):
+    """Download counters of one channel in one run."""
+
+    files: int = 0
+    bytes: int = 0
+    posts: int = 0
+    skipped: int = 0  # in the last pass
+    failed_posts: set[int] = set()
+    duration_sec: float = 0.0
+    download_sec: float = 0.0  # time spent on files only
+
+
+class DownloadStats(BaseModel):
+    """Download counters of one run."""
+
+    proxy: str = ""
+    drops: int = 0
+    proxy_switches: int = 0
+    retries: int = 0
+    completed: set[str] = set()
+    unavailable: set[str] = set()
+    channels: dict[str, ChannelStats] = {}
+    plan: dict[str, ChannelPlan] = {}
+
+    def channel(self, channel_id: str) -> ChannelStats:
+        return self.channels.setdefault(channel_id, ChannelStats())
+
+    @property
+    def planned_posts(self) -> int:
+        return sum(p.total_posts for p in self.plan.values())
+
+    @property
+    def planned_bytes(self) -> int:
+        return sum(p.total_bytes for p in self.plan.values())
+
+    @property
+    def left_posts(self) -> int:
+        return sum(len(p.pending) for p in self.plan.values())
+
+    @property
+    def left_bytes(self) -> int:
+        return sum(sum(p.pending.values()) for p in self.plan.values())
+
+    def mark_done(self, channel_id: str, post_id: int) -> None:
+        if channel_id in self.plan:
+            self.plan[channel_id].pending.pop(post_id, None)
+
+    def eta_sec(self) -> Optional[float]:
+        """Time left by the average speed of this run plus the pauses between posts."""
+        size: int = sum(c.bytes for c in self.channels.values())
+        spent: float = sum(c.download_sec for c in self.channels.values())
+        if not size or not spent:
+            return None
+        return self.left_bytes * spent / size + self.left_posts * AVG_POST_PAUSE_SEC
 
 
 def _post_media_files(post_dir: Path) -> list[Path]:
@@ -461,6 +519,94 @@ def is_post_complete(message: Message, post_dir: Path) -> bool:
     if not _has_downloadable_media(message):
         return True
     return any(_is_media_file_valid(message, f) for f in _post_media_files(post_dir))
+
+
+def _media_size(message: Message) -> int:
+    return (message.file.size or 0) if _has_downloadable_media(message) else 0
+
+
+async def plan_channel(
+    client: TelegramClient, channel_id: str, count: int, work_dir: Path, since: Optional[datetime]
+) -> ChannelPlan:
+    """List the posts of a channel that are not downloaded yet. Downloads no media."""
+    channel_dir: Path = work_dir / channel_to_folder_name(channel_id)
+    channel = await resolve_channel(client, channel_id, channel_dir)
+    pending: dict[int, int] = {}
+    async for message in client.iter_messages(channel, limit=count):
+        if since and message.date and message.date < since:
+            break
+        if not is_post_complete(message, channel_dir / str(message.id)):
+            pending[message.id] = _media_size(message)
+    return ChannelPlan(total_posts=len(pending), total_bytes=sum(pending.values()), pending=pending)
+
+
+async def plan_download(
+    client: TelegramClient,
+    channels: list[str],
+    count: int,
+    work_dir: Path,
+    since: Optional[datetime],
+    stats: DownloadStats,
+) -> None:
+    """
+    Fill stats.plan for channels that have no plan yet and log it.
+
+    A channel that cannot be listed is reported and does not stop the download.
+    """
+    timeout: float = float(os.getenv("PLAN_TIMEOUT_SEC", "60"))
+    not_planned: list[str] = []
+    missing: list[str] = [ch for ch in channels if ch not in stats.plan]
+    if not missing:
+        return
+    started: float = time.monotonic()
+    for channel_id in missing:
+        try:
+            stats.plan[channel_id] = await asyncio.wait_for(
+                plan_channel(client, channel_id, count, work_dir, since), timeout=timeout
+            )
+        except Exception as e:
+            logger.warning(f"Cannot plan {channel_id}: {e!r}")
+            not_planned.append(channel_id)
+
+    logger.info(
+        f"Plan: {len(stats.plan)} channels, {stats.left_posts} posts, "
+        f"{stats.left_bytes / 1024 / 1024:.1f} MB ({time.monotonic() - started:.1f} s)"
+    )
+    for channel_id, plan in stats.plan.items():
+        logger.info(
+            f"  {channel_id}: {len(plan.pending)} posts, "
+            f"{sum(plan.pending.values()) / 1024 / 1024:.1f} MB"
+        )
+    for channel_id in not_planned:
+        logger.info(f"  {channel_id}: unknown")
+    log_event(
+        "download_plan",
+        posts=stats.left_posts,
+        bytes=stats.left_bytes,
+        channels={
+            ch: {"posts": len(p.pending), "bytes": sum(p.pending.values())}
+            for ch, p in stats.plan.items()
+        },
+        not_planned=not_planned,
+    )
+
+
+def log_progress(stats: DownloadStats) -> None:
+    """Log how much of the plan is done and the estimated time left."""
+    if not stats.planned_posts:
+        return
+    done_posts: int = stats.planned_posts - stats.left_posts
+    done_bytes: int = stats.planned_bytes - stats.left_bytes
+    eta: Optional[float] = stats.eta_sec()
+    eta_text: str = f", about {eta / 60:.0f} min left" if eta is not None else ""
+    logger.info(
+        f"Progress: {done_posts}/{stats.planned_posts} posts, "
+        f"{done_bytes / 1024 / 1024:.0f}/{stats.planned_bytes / 1024 / 1024:.0f} MB{eta_text}"
+    )
+    log_event(
+        "progress", posts_done=done_posts, posts_total=stats.planned_posts, bytes_done=done_bytes,
+        bytes_total=stats.planned_bytes, eta_sec=None if eta is None else round(eta),
+    )
 
 
 async def download_post_media(
@@ -508,6 +654,7 @@ async def download_channel_posts(
     work_dir: Path,
     since: Optional[datetime] = None,
     refresh_meta: bool = False,
+    stats: Optional[DownloadStats] = None,
 ) -> None:
     """
     Download recent posts from a channel into work/<channel>/<post_id>/.
@@ -533,6 +680,9 @@ async def download_channel_posts(
     """
     max_attempts: int = int(os.getenv("MEDIA_MAX_ATTEMPTS", "5"))
     failed_posts: list[int] = []
+    stats = stats or DownloadStats()
+    ch_stats: ChannelStats = stats.channel(channel_id)
+    ch_stats.skipped = 0
     channel_dir: Path = work_dir / channel_to_folder_name(channel_id)
     channel_dir.mkdir(parents=True, exist_ok=True)
 
@@ -565,12 +715,14 @@ async def download_channel_posts(
         if refresh_meta and not meta_exists:
             logger.debug(f"[{ch}][{total}/{count}] Post {message.id}: not downloaded, skipping in refresh mode")
             skipped += 1
+            ch_stats.skipped += 1
             continue
 
         # In normal mode skip already downloaded posts
         if not refresh_meta and is_post_complete(message, post_dir):
-            logger.info(f"[{ch}][{total}/{count}] Post {message.id}: already downloaded, skipping")
+            logger.debug(f"[{ch}][{total}/{count}] Post {message.id}: already downloaded, skipping")
             skipped += 1
+            ch_stats.skipped += 1
             continue
 
         if refresh_meta and meta_exists:
@@ -589,6 +741,8 @@ async def download_channel_posts(
             "date": message.date.isoformat() if message.date else None,
             "has_media": message.media is not None,
             "media_type": type(message.media).__name__ if message.media else None,
+            # Same id when the file is forwarded to another channel: used to find repeats
+            "tg_doc_id": message.document.id if message.document else None,
             "views": getattr(message, "views", None),
             "forwards": getattr(message, "forwards", None),
             "replies": getattr(message.replies, "replies", None) if getattr(message, "replies", None) else None,
@@ -604,7 +758,12 @@ async def download_channel_posts(
             (post_dir / "text.txt").unlink()
 
         if refresh_meta and meta_exists:
-            # Meta-only refresh — do not download media
+            # Meta-only refresh — do not download media; checks of the unchanged file stay valid
+            try:
+                old_meta = json.loads((post_dir / "meta.json").read_text(encoding="utf-8"))
+                meta.update({k: old_meta[k] for k in REFRESH_KEPT_META_KEYS if k in old_meta})
+            except (OSError, ValueError, TypeError) as e:
+                logger.warning(f"[{ch}] Post {message.id}: cannot read old meta.json: {e}")
             (post_dir / "meta.json").write_text(
                 json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8"
             )
@@ -623,6 +782,8 @@ async def download_channel_posts(
 
         # Download media
         if message.media:
+            started: float = time.monotonic()
+            attempt: int = _media_failures[post_dir] + 1
             try:
                 media_path: Optional[Path] = await download_post_media(client, message, post_dir)
             except Exception as e:
@@ -630,20 +791,46 @@ async def download_channel_posts(
                 attempts: int = _media_failures[post_dir]
                 logger.error(
                     f"[{ch}][{total}/{count}] Post {message.id}: media download failed "
-                    f"(attempt {attempts}/{max_attempts}): {e!r}"
+                    f"(attempt {attempts}/{max_attempts}, {time.monotonic() - started:.0f} s, "
+                    f"proxy {stats.proxy}): {e!r}"
+                )
+                ch_stats.failed_posts.add(message.id)
+                log_event(
+                    "file_failed", channel=ch, post_id=message.id, attempt=attempts,
+                    duration_sec=round(time.monotonic() - started, 1), proxy=stats.proxy, error=repr(e),
                 )
                 if attempts < max_attempts:
                     failed_posts.append(message.id)
                 await _human_delay(short=False)
                 continue
             if media_path:
-                logger.info(f"[{ch}][{total}/{count}] Post {message.id}: saved media → {media_path.name}")
+                size: int = media_path.stat().st_size
+                elapsed: float = max(time.monotonic() - started, 0.001)
+                size_mb: float = size / 1024 / 1024
+                logger.info(
+                    f"[{ch}][{total}/{count}] Post {message.id}: saved media → {media_path.name} "
+                    f"({size_mb:.2f} MB in {elapsed:.1f} s, {size_mb / elapsed:.2f} MB/s, "
+                    f"proxy {stats.proxy}, attempt {attempt})"
+                )
+                log_event(
+                    "file_downloaded", channel=ch, post_id=message.id, file=media_path.name, bytes=size,
+                    duration_sec=round(elapsed, 2), mb_per_sec=round(size_mb / elapsed, 3),
+                    proxy=stats.proxy, attempt=attempt,
+                )
+                ch_stats.files += 1
+                ch_stats.bytes += size
+                ch_stats.download_sec += elapsed
             else:
                 logger.info(f"[{ch}][{total}/{count}] Post {message.id}: no downloadable media")
 
         (post_dir / "meta.json").write_text(
             json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8"
         )
+        ch_stats.failed_posts.discard(message.id)
+        ch_stats.posts += 1
+        stats.mark_done(channel_id, message.id)
+        if message.media:
+            log_progress(stats)
         await _human_delay(short=not message.media)
         downloaded += 1
 
@@ -690,6 +877,7 @@ async def _download_with_watchdog(
     since: Optional[datetime],
     monitor: ConnectionDropMonitor,
     refresh_meta: bool = False,
+    stats: Optional[DownloadStats] = None,
 ) -> bool:
     """
     Run download_channel_posts concurrently with a proxy watchdog task.
@@ -701,7 +889,7 @@ async def _download_with_watchdog(
     Raises any exception coming from the download task (non-proxy errors).
     """
     download_task = asyncio.create_task(
-        download_channel_posts(client, channel_id, count, work_dir, since, refresh_meta)
+        download_channel_posts(client, channel_id, count, work_dir, since, refresh_meta, stats)
     )
     watchdog_task = asyncio.create_task(_proxy_watchdog(monitor))
 
@@ -731,6 +919,48 @@ async def _download_with_watchdog(
             raise exc
 
     return False
+
+
+def log_download_summary(stats: DownloadStats, total_channels: int, duration_sec: float) -> None:
+    """Log the result of a run per channel and in total."""
+    logger.info("=" * 60)
+    logger.info("Download summary")
+    for channel_id, ch in stats.channels.items():
+        state: str = (
+            "completed" if channel_id in stats.completed
+            else "unavailable" if channel_id in stats.unavailable
+            else "NOT COMPLETED"
+        )
+        logger.info(
+            f"  {channel_id}: {state}, {ch.posts} posts, {ch.files} files, "
+            f"{ch.bytes / 1024 / 1024:.1f} MB, {ch.skipped} skipped, "
+            f"{len(ch.failed_posts)} failed, {ch.duration_sec:.0f} s"
+        )
+        log_event(
+            "channel_summary", channel=channel_id, state=state.lower(), posts=ch.posts, files=ch.files,
+            bytes=ch.bytes, skipped=ch.skipped, failed_posts=sorted(ch.failed_posts),
+            duration_sec=round(ch.duration_sec, 1),
+        )
+    files: int = sum(c.files for c in stats.channels.values())
+    size: int = sum(c.bytes for c in stats.channels.values())
+    skipped: int = sum(c.skipped for c in stats.channels.values())
+    failed: int = sum(len(c.failed_posts) for c in stats.channels.values())
+    logger.info(
+        f"  Total: {len(stats.completed)}/{total_channels} channels, {files} files, "
+        f"{size / 1024 / 1024:.1f} MB, {skipped} skipped, {failed} failed, {stats.drops} drops, "
+        f"{stats.proxy_switches} proxy switches, {stats.retries} retries, {duration_sec:.0f} s"
+    )
+    logger.info(
+        f"  Plan: {stats.planned_posts} posts, {stats.planned_bytes / 1024 / 1024:.1f} MB; "
+        f"actual: {sum(c.posts for c in stats.channels.values())} posts, {size / 1024 / 1024:.1f} MB"
+    )
+    logger.info("=" * 60)
+    log_event(
+        "download_summary", planned_posts=stats.planned_posts, planned_bytes=stats.planned_bytes, channels_total=total_channels, channels_completed=len(stats.completed),
+        channels_unavailable=sorted(stats.unavailable), files=files, bytes=size, skipped=skipped,
+        failed=failed, drops=stats.drops, proxy_switches=stats.proxy_switches, retries=stats.retries,
+        duration_sec=round(duration_sec, 1),
+    )
 
 
 async def cmd_download(args: argparse.Namespace) -> None:
@@ -784,7 +1014,27 @@ async def cmd_download(args: argparse.Namespace) -> None:
         logger.error(f"Credential error: {e}")
         raise
 
-    # Retry loop: keep trying if not all channels complete
+    stats = DownloadStats()
+    started: float = time.monotonic()
+    with logged_run("download"):
+        try:
+            await _run_download_passes(
+                channels, credentials, count, work_dir, since, refresh_meta, stats
+            )
+        finally:
+            log_download_summary(stats, len(channels), time.monotonic() - started)
+
+
+async def _run_download_passes(
+    channels: list[str],
+    credentials: TelegramCredentials,
+    count: int,
+    work_dir: Path,
+    since: Optional[datetime],
+    refresh_meta: bool,
+    stats: DownloadStats,
+) -> None:
+    """Try every proxy for unfinished channels; pause and repeat until done or out of retries."""
     max_retries: int = int(os.getenv("DOWNLOAD_MAX_RETRIES", "10"))
     retry_delay_min: float = float(os.getenv("DOWNLOAD_RETRY_DELAY_MIN", "10"))
     retry_count = 0
@@ -800,6 +1050,8 @@ async def cmd_download(args: argparse.Namespace) -> None:
 
         completed_channels: set[str] = set()
         unavailable_channels: set[str] = set()
+        stats.completed = completed_channels
+        stats.unavailable = unavailable_channels
         max_attempts: int = max(proxy_manager.count, 1)
 
         for attempt in range(max_attempts):
@@ -815,6 +1067,11 @@ async def cmd_download(args: argparse.Namespace) -> None:
             logger.info(
                 f"Proxy attempt {attempt + 1}/{max_attempts}: {proxy_manager.describe_current()}"
             )
+
+            stats.proxy = proxy_manager.describe_current()
+            drops_before: int = monitor.total_drops
+            attempt_started: float = time.monotonic()
+            log_event("proxy_started", proxy=stats.proxy, channels_left=len(remaining))
 
             client: TelegramClient = TelegramClient(
                 "vsnifer_session",
@@ -832,34 +1089,54 @@ async def cmd_download(args: argparse.Namespace) -> None:
                         client.start(bot_token=credentials.bot_token), timeout=30
                     )
 
+                if not refresh_meta:
+                    await plan_download(client, remaining, count, work_dir, since, stats)
+
                 for channel_id in remaining:
                     logger.info(f"--- Channel: {channel_id} ---")
+                    channel_started: float = time.monotonic()
                     try:
                         switch_triggered = await _download_with_watchdog(
-                            client, channel_id, count, work_dir, since, monitor, refresh_meta
+                            client, channel_id, count, work_dir, since, monitor, refresh_meta, stats
                         )
                     except PERMANENT_CHANNEL_ERRORS as e:
                         logger.error(f"Channel {channel_id} is unavailable, skipping: {e!r}")
+                        log_event("channel_unavailable", channel=channel_id, error=repr(e))
                         unavailable_channels.add(channel_id)
                         continue
                     except Exception as e:
                         # Not completed: stays in the list for the next proxy or retry
                         logger.error(f"Failed to download from {channel_id}, will retry: {e!r}")
+                        log_event("channel_failed", channel=channel_id, proxy=stats.proxy, error=repr(e))
                         continue
+                    finally:
+                        stats.channel(channel_id).duration_sec += time.monotonic() - channel_started
 
                     if switch_triggered:
                         logger.warning(
                             f"Proxy switch triggered during '{channel_id}' — "
                             f"will reconnect and resume"
                         )
+                        stats.proxy_switches += 1
+                        log_event("proxy_switch", channel=channel_id, proxy=stats.proxy)
                         monitor.reset()
                         break
 
                     completed_channels.add(channel_id)
+                    if channel_id in stats.plan:
+                        # Posts given up on or no longer listed must not inflate the ETA
+                        stats.plan[channel_id].pending.clear()
 
             except Exception as e:
-                logger.error(f"Client error on attempt {attempt + 1}: {e}")
+                logger.error(f"Client error on attempt {attempt + 1}: {e!r}")
+                log_event("client_error", proxy=stats.proxy, error=repr(e))
             finally:
+                drops: int = monitor.total_drops - drops_before
+                stats.drops += drops
+                log_event(
+                    "proxy_finished", proxy=stats.proxy, drops=drops,
+                    duration_sec=round(time.monotonic() - attempt_started, 1),
+                )
                 await client.disconnect()
 
         monitor.detach()
@@ -874,6 +1151,8 @@ async def cmd_download(args: argparse.Namespace) -> None:
         # Not all channels completed — check if we should retry
         if retry_count < max_retries:
             retry_count += 1
+            stats.retries = retry_count
+            log_event("retry_pause", retry=retry_count, channels_completed=len(completed_channels))
             logger.warning(
                 f"Only {len(completed_channels)}/{len(channels)} channels completed. "
                 f"Retry {retry_count}/{max_retries} after {retry_delay_min:g} minutes..."

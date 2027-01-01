@@ -38,6 +38,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable, Optional
@@ -46,24 +47,23 @@ from dotenv import load_dotenv
 from pydantic import BaseModel
 
 from config import AdFilterConfig, load_app_config
+from ffmpeg_tools import find_ffmpeg, find_ffprobe
+from log_setup import RUN_ID, log_event, logged_run, setup_logging
+from video_dedup import (
+    Clip,
+    ClipRecord,
+    DedupConfig,
+    DuplicateFinder,
+    IssueRecord,
+    JoinHistory,
+    VideoFingerprint,
+    load_fingerprints,
+)
 
 load_dotenv()
 
-_log_level: int = getattr(logging, os.getenv("LOG_LEVEL", "INFO").upper(), logging.INFO)
-_logs_dir: Path = Path("logs")
-_logs_dir.mkdir(exist_ok=True)
-_log_file: Path = _logs_dir / f"{Path(__file__).stem}.log"
-
-logging.basicConfig(
-    level=_log_level,
-    format="%(asctime)s - %(levelname)s - %(message)s",
-    handlers=[
-        logging.FileHandler(_log_file),
-        logging.StreamHandler(),
-    ],
-)
+setup_logging(Path(__file__).stem)
 logger = logging.getLogger(__name__)
-logger.debug(f"Logging level: {logging.getLevelName(_log_level)}, log file: {_log_file}")
 
 # Video file extensions to collect
 VIDEO_EXTENSIONS: set[str] = {".mp4", ".mkv", ".avi", ".mov", ".webm", ".m4v", ".ts"}
@@ -116,42 +116,6 @@ def load_interest_weights() -> InterestWeights:
         forwards=float(os.getenv("INTEREST_W_FORWARDS", "5")),
         replies=float(os.getenv("INTEREST_W_REPLIES", "2")),
     )
-
-
-def find_ffmpeg() -> Path:
-    """
-    Locate ffmpeg binary.
-    Checks FFMPEG_HOME env var first, then falls back to PATH.
-    """
-    ffmpeg_home: str = os.getenv("FFMPEG_HOME", "")
-    logger.debug(f"FFMPEG_HOME env: '{ffmpeg_home}'")
-    if ffmpeg_home:
-        candidate: Path = Path(ffmpeg_home) / "bin" / "ffmpeg.exe"
-        logger.debug(f"Checking candidate: {candidate}")
-        if candidate.exists():
-            return candidate
-        candidate = Path(ffmpeg_home) / "ffmpeg.exe"
-        logger.debug(f"Checking candidate: {candidate}")
-        if candidate.exists():
-            return candidate
-    logger.debug("Falling back to ffmpeg from PATH")
-    return Path("ffmpeg")
-
-
-def find_ffprobe() -> Path:
-    """
-    Locate ffprobe binary (same directory as ffmpeg).
-    Checks FFMPEG_HOME env var first, then falls back to PATH.
-    """
-    ffmpeg_home: str = os.getenv("FFMPEG_HOME", "")
-    if ffmpeg_home:
-        for subdir in ("bin", ""):
-            candidate: Path = Path(ffmpeg_home) / subdir / "ffprobe.exe"
-            logger.debug(f"Checking ffprobe candidate: {candidate}")
-            if candidate.exists():
-                return candidate
-    logger.debug("Falling back to ffprobe from PATH")
-    return Path("ffprobe")
 
 
 def read_post_date(post_dir: Path) -> datetime:
@@ -1351,6 +1315,106 @@ def pick_bookends(
     return bookends
 
 
+def post_key(video: Path) -> str:
+    """<channel>/<post_id> of a post video."""
+    return f"{video.parent.parent.name}/{video.parent.name}"
+
+
+def _describe_post(post: str, video_file: str) -> str:
+    channel, _, post_id = post.rpartition("/")
+    return f"[{channel}] post {post_id} ({video_file})"
+
+
+def remove_duplicates(
+    videos: list[Path],
+    scores: dict[Path, float],
+    orientation: str,
+    history: JoinHistory,
+    cfg: DedupConfig,
+    ffmpeg: Path,
+    ffprobe: Path,
+) -> tuple[list[Path], dict[Path, VideoFingerprint]]:
+    """
+    Drop clips that repeat a clip of this selection or of recent issues of this orientation.
+
+    Inside the selection the clip with the best interest score is kept (on a tie, the
+    earlier post). Every excluded clip is logged with the clip it repeats and the reason.
+    Returns the remaining videos in their original order and the fingerprints of all clips.
+    """
+    started: float = time.monotonic()
+    logger.info(f"Dedup: fingerprinting {len(videos)} video(s) ({cfg.workers} worker(s))...")
+    fingerprints, computed = load_fingerprints(videos, ffmpeg, ffprobe, cfg.workers)
+
+    issues: list[IssueRecord] = history.recent(orientation, cfg, date.today())
+    past_clips: list[Clip] = [
+        Clip(post=rec.post, fingerprint=rec.fingerprint, issue_date=issue.date, issue_output=issue.output)
+        for issue in issues
+        for rec in issue.clips
+    ]
+    # Priority: best score first; sorted() is stable, so equal scores keep date order
+    ranked: list[Path] = sorted((v for v in videos if v in fingerprints), key=lambda v: -scores.get(v, 0.0))
+    current: list[Clip] = [Clip(post=post_key(v), fingerprint=fingerprints[v]) for v in ranked]
+    exclusions, boilerplate = DuplicateFinder(cfg).find(current, past_clips)
+
+    excluded: set[Path] = set()
+    by_post: dict[str, Path] = {post_key(v): v for v in ranked}
+    for ex in exclusions:
+        excluded.add(by_post[ex.post])
+        where: str = (
+            f"in issue {ex.issue_date} ({Path(ex.issue_output or '').name})"
+            if ex.scope == "history" else "kept in this selection"
+        )
+        logger.info(
+            f"DUPLICATE: {_describe_post(ex.post, ex.video_file)} — same video as "
+            f"{_describe_post(ex.matched_post, ex.matched_video_file)} {where}: {ex.reason} {ex.score:.2f}"
+        )
+        log_event("duplicate_skipped", orientation=orientation, **ex.model_dump())
+
+    from_history: int = sum(ex.scope == "history" for ex in exclusions)
+    remaining: list[Path] = [v for v in videos if v not in excluded]
+    logger.info(
+        f"Dedup: {len(exclusions)} video(s) excluded ({from_history} shown in the last "
+        f"{len(issues)} {orientation} issue(s), {len(exclusions) - from_history} repeated in this "
+        f"selection), {len(remaining)} left; {computed} fingerprint(s) computed, "
+        f"{len(videos) - len(fingerprints)} failed, {boilerplate} boilerplate frame(s) ignored"
+    )
+    log_event(
+        "dedup_summary",
+        orientation=orientation,
+        candidates=len(videos),
+        excluded=len(exclusions),
+        excluded_history=from_history,
+        excluded_selection=len(exclusions) - from_history,
+        remaining=len(remaining),
+        history_issues=len(issues),
+        history_clips=len(past_clips),
+        fingerprints_computed=computed,
+        fingerprints_failed=len(videos) - len(fingerprints),
+        boilerplate_frames=boilerplate,
+        duration_sec=round(time.monotonic() - started, 1),
+    )
+    return remaining, fingerprints
+
+
+def save_issue(
+    state_dir: Path,
+    history: JoinHistory,
+    orientation: str,
+    output: Path,
+    clips: list[Path],
+    fingerprints: dict[Path, VideoFingerprint],
+) -> None:
+    """Add the built issue with its clip fingerprints to the history file."""
+    records: list[ClipRecord] = [
+        ClipRecord(post=post_key(v), fingerprint=fingerprints[v]) for v in clips if v in fingerprints
+    ]
+    history.add(orientation, IssueRecord(
+        date=date.today().isoformat(), run_id=RUN_ID, output=str(output), clips=records,
+    ))
+    path: Path = history.save(state_dir)
+    logger.info(f"Issue saved to {path} ({orientation}): {len(records)} clip fingerprint(s)")
+
+
 def arrange_videos(
     videos: list[Path],
     scores: dict[Path, float],
@@ -1606,6 +1670,18 @@ Examples:
         default=False,
         help="Do not add intro/outro clips even if BOOKEND_DIR is set.",
     )
+    parser.add_argument(
+        "--no-dedup",
+        action="store_true",
+        default=False,
+        help=(
+            "Do not exclude repeated videos and do not record this issue in "
+            "STATE_DIR/join_history.json. By default a clip is excluded when the same "
+            "video is already in this selection (the better rated copy stays) or was in "
+            "the last DEDUP_HISTORY_ISSUES issues (and the last DEDUP_HISTORY_DAYS days) "
+            "of the same orientation. Runs with --limit are never recorded."
+        ),
+    )
 
     if len(sys.argv) == 1:
         parser.print_help()
@@ -1669,6 +1745,14 @@ Examples:
     _out_w, _out_h = output_dimensions(args.orientation)
     _bookends_enabled: bool = bool(args.bookend_dir) and not args.no_bookends
     _bookends_str: str = args.bookend_dir if _bookends_enabled else "disabled"
+    dedup_cfg: DedupConfig = DedupConfig.from_env()
+    _dedup_str: str = "DISABLED (--no-dedup)" if args.no_dedup else (
+        f"ON  (last {dedup_cfg.history_issues} issue(s)"
+        + (f" + last {dedup_cfg.history_days} day(s)" if dedup_cfg.history_days > 0 else "")
+        + f" of {args.orientation}; history "
+        + ("not saved: --limit" if args.limit is not None else "saved")
+        + ")"
+    )
 
     summary_lines = [
         "",
@@ -1683,6 +1767,7 @@ Examples:
         f"  Video limit   : {_limit_str}",
         f"  Ad filter     : {_ad_filter_str}",
         f"  Bookends      : {_bookends_str}",
+        f"  Dedup         : {_dedup_str}",
         f"  Audio delay   : {args.audio_delay_ms} ms"
         + (" (disabled)" if args.audio_delay_ms == 0 else ""),
         "=" * 60,
@@ -1780,6 +1865,17 @@ Examples:
         f"forwards={weights.forwards}, replies={weights.replies})"
     )
     interest_scores: dict[Path, float] = compute_interest_scores(videos, weights)
+
+    history: JoinHistory = JoinHistory.load(_state_dir)
+    fingerprints: dict[Path, VideoFingerprint] = {}
+    if not args.no_dedup:
+        videos, fingerprints = remove_duplicates(
+            videos, interest_scores, args.orientation, history, dedup_cfg, ffmpeg, ffprobe,
+        )
+        if not videos:
+            logger.error("All videos were already used in recent issues. Use --no-dedup to bypass.")
+            raise SystemExit(1)
+
     if args.sort in ("interest-asc", "interest-desc"):
         reverse_order = args.sort == "interest-desc"
         videos = sorted(videos, key=lambda v: interest_scores[v], reverse=reverse_order)
@@ -1800,6 +1896,7 @@ Examples:
             videos = [videos[i] for i in chosen]
             logger.info(f"--limit {args.limit}: randomly selected {len(videos)} of the filtered set")
 
+    content_videos: list[Path] = list(videos)
     bookends: Optional[Bookends] = None
     if _bookends_enabled:
         bookends = pick_bookends(
@@ -1832,6 +1929,7 @@ Examples:
     out_width, out_height = output_dimensions(args.orientation)
     logger.info(f"Output orientation: {args.orientation} ({out_width}×{out_height})")
 
+    encode_started: float = time.monotonic()
     run_ffmpeg(
         ffmpeg, ffprobe, videos, output, work_dir,
         audio_delay_ms=args.audio_delay_ms,
@@ -1839,11 +1937,29 @@ Examples:
         out_height=out_height,
     )
 
+    log_event(
+        "video_built",
+        output=output,
+        orientation=args.orientation,
+        sort=args.sort,
+        clips=len(videos),
+        best_clip=videos[0],
+        bookends=bookends.names if bookends else [],
+        bytes=output.stat().st_size,
+        duration_sec=round(time.monotonic() - encode_started, 1),
+    )
+
     # Persist only after a successful encode, so a failed run does not burn the picks
     if bookends:
         save_bookends(_state_dir, args.orientation, bookends)
+    if not args.no_dedup and args.limit is None:
+        save_issue(_state_dir, history, args.orientation, output, content_videos, fingerprints)
 
 
 if __name__ == "__main__":
-    main()
+    if len(sys.argv) == 1 or {"-h", "--help"} & set(sys.argv[1:]):
+        main()
+    else:
+        with logged_run("join"):
+            main()
 

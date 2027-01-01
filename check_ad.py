@@ -40,7 +40,8 @@ import sys
 import time
 from datetime import date, timedelta
 from pathlib import Path
-from typing import Optional
+from concurrent.futures import ThreadPoolExecutor
+from typing import Callable, Optional
 
 # Load .env BEFORE third-party clients (langsmith, requests) are imported so
 # that HTTPS_PROXY and LANGSMITH_* vars are already in os.environ when those
@@ -61,24 +62,13 @@ from langsmith import traceable
 from pydantic import BaseModel
 
 from config import ChannelConfig, load_app_config
+from log_setup import log_event, logged_run, setup_logging
 
 
 # ---------------------------------------------------------------------------
 # Logging
 # ---------------------------------------------------------------------------
-_log_level: int = getattr(logging, os.getenv("LOG_LEVEL", "INFO").upper(), logging.INFO)
-_logs_dir: Path = Path("logs")
-_logs_dir.mkdir(exist_ok=True)
-_log_file: Path = _logs_dir / f"{Path(__file__).stem}.log"
-
-logging.basicConfig(
-    level=_log_level,
-    format="%(asctime)s - %(levelname)s - %(message)s",
-    handlers=[
-        logging.FileHandler(_log_file, encoding="utf-8"),
-        logging.StreamHandler(),
-    ],
-)
+setup_logging(Path(__file__).stem)
 logger: logging.Logger = logging.getLogger(__name__)
 
 
@@ -590,6 +580,7 @@ def classify_batch(
 # ---------------------------------------------------------------------------
 # Command: update
 # ---------------------------------------------------------------------------
+@logged_run("check_ad.update")
 def cmd_update(args: argparse.Namespace) -> None:
     """
     Scan WORK_DIR for posts without ad_check, send them to LLM in batches,
@@ -701,6 +692,7 @@ def cmd_update(args: argparse.Namespace) -> None:
                 logger.info(f"[{post.id}] pre-filter: ad_rate {old['ad_rate']:.2f} -> 0.0")
             else:
                 logger.info(f"[{post.id}] pre-filter: ad_rate=0.0")
+            log_event("ad_checked", post=post.id, ad_rate=0.0, method="whitelist")
             updated += 1
         except Exception as exc:
             logger.error(f"[{post.id}] failed to write meta.json: {exc}")
@@ -712,10 +704,17 @@ def cmd_update(args: argparse.Namespace) -> None:
         ids: str = ", ".join(p.id for p in batch)
         logger.info(f"Batch [{batch_start + 1}..{batch_start + len(batch)}/{llm_total}]: {ids}")
 
+        batch_started: float = time.monotonic()
         results: list[AdCheckResult] = classify_batch(
             batch, config, prompt_system, prompt_after_template, think=args.think
         )
 
+        batch_sec: float = time.monotonic() - batch_started
+        logger.info(f"Batch finished in {batch_sec:.1f} s, {len(results)}/{len(batch)} result(s)")
+        log_event(
+            "llm_batch", model=config.model, posts=len(batch), results=len(results),
+            duration_sec=round(batch_sec, 1),
+        )
         if not results:
             logger.error(f"Batch failed -- skipping {len(batch)} post(s)")
             errors += len(batch)
@@ -738,12 +737,16 @@ def cmd_update(args: argparse.Namespace) -> None:
                     )
                 else:
                     logger.info(f"[{post.id}] ad_rate={result.ad_rate:.2f}  {result.proof_of_ad}")
+                log_event(
+                    "ad_checked", post=post.id, ad_rate=result.ad_rate, method="llm", proof=result.proof_of_ad
+                )
                 updated += 1
             except Exception as exc:
                 logger.error(f"[{post.id}] failed to write meta.json: {exc}")
                 errors += 1
 
     logger.info(f"Done. Updated: {updated}  Errors: {errors}  Total: {total}")
+    log_event("ad_check_summary", updated=updated, errors=errors, total=total)
 
 
 # ---------------------------------------------------------------------------
@@ -865,6 +868,7 @@ def compute_nude_rate(video_path: Path, max_frames: int = 10) -> float:
 # Command: update-nudes
 # ---------------------------------------------------------------------------
 
+@logged_run("check_ad.update_nudes")
 def cmd_update_nudes(args: argparse.Namespace) -> None:
     """
     Scan WORK_DIR for posts that contain video files, compute nude_rate for each
@@ -891,15 +895,99 @@ def cmd_update_nudes(args: argparse.Namespace) -> None:
         logger.info(
             "Date filter: [%s — %s]", effective_start or "...", effective_end or "..."
         )
-    date_filter_active: bool = effective_start is not None or effective_end is not None
+    posts_with_video: list[VideoPost] = _collect_video_posts(
+        work_dir, args.channel, effective_start, effective_end,
+        needs_work=lambda meta, _video: args.force or "nude_check" not in meta,
+    )
 
-    # ---- collect posts with video files ----
-    posts_with_video: list[dict] = []
+    if not posts_with_video:
+        logger.info("No posts with video files to process.")
+        return
+
+    if args.limit:
+        posts_with_video = posts_with_video[: args.limit]
+        logger.info("Limited to first %d post(s) by --limit", len(posts_with_video))
+
+    logger.info(
+        "Found %d post(s) with video files to analyze (frames_per_video=%d)",
+        len(posts_with_video), args.frames,
+    )
+
+    if args.dry_run:
+        logger.info("[DRY RUN] Would analyze:")
+        for p in posts_with_video:
+            logger.info("  %s  (%s)", p.id, p.video_file.name)
+        return
+
+    total: int = len(posts_with_video)
+    updated: int = 0
+    errors: int = 0
+
+    for i, post_info in enumerate(posts_with_video, 1):
+        post_uid: str = post_info.id
+        video_file: Path = post_info.video_file
+        meta_path: Path = post_info.meta_path
+
+        logger.info("[%d/%d] %s: analyzing %s", i, total, post_uid, video_file.name)
+
+        check_started: float = time.monotonic()
+        try:
+            nude_rate = compute_nude_rate(video_file, max_frames=args.frames)
+        except Exception as exc:
+            logger.error("[%s] compute_nude_rate failed: %s", post_uid, exc, exc_info=True)
+            errors += 1
+            continue
+
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            meta["nude_check"] = {
+                "nude_rate": nude_rate,
+                "video_file": video_file.name,
+                "frames_sampled": args.frames,
+            }
+            meta_path.write_text(
+                json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+            logger.info("[%s] nude_rate=%.4f  (%s)", post_uid, nude_rate, video_file.name)
+            log_event(
+                "nude_checked", post=post_uid, nude_rate=nude_rate,
+                duration_sec=round(time.monotonic() - check_started, 2),
+            )
+            updated += 1
+        except Exception as exc:
+            logger.error("[%s] failed to write meta.json: %s", post_uid, exc)
+            errors += 1
+
+    logger.info("Done. Updated: %d  Errors: %d  Total: %d", updated, errors, total)
+    log_event("nude_check_summary", updated=updated, errors=errors, total=total)
+
+
+class VideoPost(BaseModel):
+    """A downloaded post with a video file."""
+
+    id: str  # <channel>/<post_id>
+    meta_path: Path
+    video_file: Path
+
+
+def _collect_video_posts(
+    work_dir: Path,
+    channel: Optional[str],
+    effective_start: Optional[date],
+    effective_end: Optional[date],
+    needs_work: Callable[[dict, Path], bool],
+) -> list[VideoPost]:
+    """
+    Posts of WORK_DIR that have meta.json and a video file, are inside the date range
+    and for which needs_work(meta, video_file) is True.
+    """
+    date_filter_active: bool = effective_start is not None or effective_end is not None
+    posts_with_video: list[VideoPost] = []
 
     for channel_dir in sorted(work_dir.iterdir()):
         if not channel_dir.is_dir() or channel_dir.name.startswith("."):
             continue
-        if args.channel and channel_dir.name != args.channel:
+        if channel and channel_dir.name != channel:
             continue
 
         channel_name: str = channel_dir.name
@@ -950,70 +1038,86 @@ def cmd_update_nudes(args: argparse.Namespace) -> None:
                     )
                     continue
 
-            if not args.force and "nude_check" in meta:
-                logger.debug("[%s/%s] already has nude_check, skipping", channel_name, post_dir.name)
+            if not needs_work(meta, video_file):
+                logger.debug("[%s/%s] already done, skipping", channel_name, post_dir.name)
                 continue
 
-            posts_with_video.append({
-                "id": f"{channel_name}/{post_dir.name}",
-                "meta_path": meta_path,
-                "video_file": video_file,
-            })
+            posts_with_video.append(VideoPost(
+                id=f"{channel_name}/{post_dir.name}", meta_path=meta_path, video_file=video_file,
+            ))
 
-    if not posts_with_video:
-        logger.info("No posts with video files to process.")
-        return
+    return posts_with_video
 
-    if args.limit:
-        posts_with_video = posts_with_video[: args.limit]
-        logger.info("Limited to first %d post(s) by --limit", len(posts_with_video))
 
-    logger.info(
-        "Found %d post(s) with video files to analyze (frames_per_video=%d)",
-        len(posts_with_video), args.frames,
+# ---------------------------------------------------------------------------
+# Command: update-hashes
+# ---------------------------------------------------------------------------
+
+@logged_run("check_ad.update_hashes")
+def cmd_update_hashes(args: argparse.Namespace) -> None:
+    """
+    Compute the content fingerprint of every post video and write it to meta.json
+    under "video_hash" (see video_dedup.py). join_video.py uses it to exclude videos
+    repeated inside a compilation or shown in recent issues; it computes missing
+    fingerprints itself, this command only does the work in advance.
+
+    Posts whose fingerprint is current (same file, same algorithm version) are skipped
+    unless --force is set.
+    """
+    from ffmpeg_tools import find_ffmpeg, find_ffprobe
+    from video_dedup import read_fingerprint, update_fingerprint
+
+    work_dir: Path = Path(args.work_dir)
+    if not work_dir.exists():
+        logger.error("Work directory not found: %s", work_dir)
+        raise SystemExit(1)
+
+    effective_start, effective_end = _resolve_date_range(
+        args.start_date, args.end_date, args.last_days
     )
+    if effective_start or effective_end:
+        logger.info("Date filter: [%s — %s]", effective_start or "...", effective_end or "...")
 
+    posts: list[VideoPost] = _collect_video_posts(
+        work_dir, args.channel, effective_start, effective_end,
+        needs_work=lambda meta, video: args.force or read_fingerprint(meta, video) is None,
+    )
+    if args.limit:
+        posts = posts[: args.limit]
+    logger.info("Found %d post video(s) without a current fingerprint", len(posts))
+    if not posts:
+        return
     if args.dry_run:
-        logger.info("[DRY RUN] Would analyze:")
-        for p in posts_with_video:
-            logger.info("  %s  (%s)", p["id"], p["video_file"].name)
+        logger.info("[DRY RUN] Would fingerprint:")
+        for p in posts:
+            logger.info("  %s  (%s)", p.id, p.video_file.name)
         return
 
-    total: int = len(posts_with_video)
+    ffmpeg, ffprobe = find_ffmpeg(), find_ffprobe()
+
+    def _one(post: VideoPost) -> tuple[VideoPost, Optional[Exception], float]:
+        started: float = time.monotonic()
+        try:
+            update_fingerprint(ffmpeg, ffprobe, post.video_file, force=args.force)
+            return post, None, time.monotonic() - started
+        except Exception as exc:
+            return post, exc, time.monotonic() - started
+
+    total: int = len(posts)
     updated: int = 0
     errors: int = 0
-
-    for i, post_info in enumerate(posts_with_video, 1):
-        post_uid: str = post_info["id"]
-        video_file: Path = post_info["video_file"]
-        meta_path: Path = post_info["meta_path"]
-
-        logger.info("[%d/%d] %s: analyzing %s", i, total, post_uid, video_file.name)
-
-        try:
-            nude_rate = compute_nude_rate(video_file, max_frames=args.frames)
-        except Exception as exc:
-            logger.error("[%s] compute_nude_rate failed: %s", post_uid, exc, exc_info=True)
-            errors += 1
-            continue
-
-        try:
-            meta = json.loads(meta_path.read_text(encoding="utf-8"))
-            meta["nude_check"] = {
-                "nude_rate": nude_rate,
-                "video_file": video_file.name,
-                "frames_sampled": args.frames,
-            }
-            meta_path.write_text(
-                json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8"
-            )
-            logger.info("[%s] nude_rate=%.4f  (%s)", post_uid, nude_rate, video_file.name)
+    with ThreadPoolExecutor(max(1, args.workers)) as pool:
+        for i, (post, error, spent) in enumerate(pool.map(_one, posts), 1):
+            if error:
+                errors += 1
+                logger.error("[%d/%d] %s: fingerprint failed: %s", i, total, post.id, error)
+                continue
             updated += 1
-        except Exception as exc:
-            logger.error("[%s] failed to write meta.json: %s", post_uid, exc)
-            errors += 1
+            logger.info("[%d/%d] %s: fingerprint saved (%s, %.1f s)", i, total, post.id, post.video_file.name, spent)
+            log_event("hash_computed", post=post.id, video_file=post.video_file.name, duration_sec=round(spent, 2))
 
     logger.info("Done. Updated: %d  Errors: %d  Total: %d", updated, errors, total)
+    log_event("hash_summary", updated=updated, errors=errors, total=total)
 
 
 # ---------------------------------------------------------------------------
@@ -1030,6 +1134,7 @@ def main() -> None:
 Commands:
   update         Scan WORK_DIR, classify unchecked posts in batches, write ad_check to meta.json
   update-nudes   Scan WORK_DIR for video posts, compute nude_rate with NudeDetector, write nude_check
+  update-hashes  Compute video fingerprints for repeat detection, write video_hash
 
 Examples:
   python check_ad.py update
@@ -1054,6 +1159,10 @@ Examples:
   python check_ad.py update-nudes --limit 20
   python check_ad.py update-nudes --last-days 7
   python check_ad.py update-nudes --force --start-date 2026-05-01 --end-date 2026-05-31
+
+  python check_ad.py update-hashes
+  python check_ad.py update-hashes --last-days 30 --workers 6
+  python check_ad.py update-hashes --force --dry-run
         """,
     )
     parser.add_argument(
@@ -1235,6 +1344,74 @@ Examples:
         ),
     )
     update_nudes_parser.set_defaults(func=cmd_update_nudes)
+
+    # --- update-hashes ---
+    update_hashes_parser = subparsers.add_parser(
+        "update-hashes",
+        help="Compute video fingerprints (repeat detection) and write video_hash to meta.json",
+    )
+    update_hashes_parser.add_argument(
+        "--work-dir",
+        type=str,
+        default=default_work_dir,
+        metavar="PATH",
+        help=f"Work directory with downloaded posts (default from .env WORK_DIR: {default_work_dir})",
+    )
+    update_hashes_parser.add_argument(
+        "--channel",
+        type=str,
+        default=None,
+        metavar="NAME",
+        help="Process only this channel subdirectory (folder name, e.g. babazoyka)",
+    )
+    update_hashes_parser.add_argument(
+        "--workers",
+        type=int,
+        default=int(os.getenv("DEDUP_WORKERS", "6")),
+        metavar="N",
+        help="Videos processed in parallel (default from .env DEDUP_WORKERS: 6)",
+    )
+    update_hashes_parser.add_argument(
+        "--force",
+        action="store_true",
+        default=False,
+        help="Recompute fingerprints that are already current",
+    )
+    update_hashes_parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        default=False,
+        help="Show what would be fingerprinted without making any changes",
+    )
+    update_hashes_parser.add_argument(
+        "--limit",
+        type=int,
+        default=None,
+        metavar="N",
+        help="Stop after processing N posts (useful for testing)",
+    )
+    update_hashes_parser.add_argument(
+        "--start-date",
+        type=_parse_date,
+        default=None,
+        metavar="YYYY-MM-DD",
+        help="Process only posts published on or after this date",
+    )
+    update_hashes_parser.add_argument(
+        "--end-date",
+        type=_parse_date,
+        default=None,
+        metavar="YYYY-MM-DD",
+        help="Process only posts published on or before this date",
+    )
+    update_hashes_parser.add_argument(
+        "--last-days",
+        type=_parse_last_days,
+        default=None,
+        metavar="N",
+        help="Process only posts from the last N days (including today). Accepts 7 or 7d.",
+    )
+    update_hashes_parser.set_defaults(func=cmd_update_hashes)
 
     # Support 'help [command]' syntax per CLAUDE.python.md conventions.
     # Rewrite: help update  ->  update --help

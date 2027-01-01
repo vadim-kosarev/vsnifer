@@ -117,6 +117,8 @@ from pydantic import BaseModel, BeforeValidator, model_validator
 
 load_dotenv()
 
+from log_setup import build_file_handler
+
 # ---------------------------------------------------------------------------
 # Configuration
 # ---------------------------------------------------------------------------
@@ -140,7 +142,7 @@ logger: logging.Logger = logging.getLogger(_log_name)
 logger.setLevel(LOG_LEVEL)
 
 _formatter = logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s")
-_file_handler = logging.FileHandler(LOGS_DIR / f"{_log_name}.log", encoding="utf-8")
+_file_handler = build_file_handler(LOGS_DIR / f"{_log_name}.log")
 _file_handler.setFormatter(_formatter)
 _console_handler = logging.StreamHandler()
 _console_handler.setFormatter(_formatter)
